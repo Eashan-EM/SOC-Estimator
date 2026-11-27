@@ -51,12 +51,12 @@ class FNN:
 
       print(f"FNN:\n\tTest Loss: {test_loss}\n\tTest MAE: {test_mae}")
 
-    def predict(self, time):
+    def predict(self, time, path):
         y_pred = self.model.predict(self.scaler.transform(self.xtest))
 
         y_pred_clipped = np.clip(y_pred, 0.0, 1.0)
 
-        soc_pred_vs_actual(time, self.ytest, y_pred_clipped, "FNN/")
+        soc_pred_vs_actual(time, self.ytest, y_pred_clipped, path)
 
     def save(self):
         self.model.save("output/models/FNN/fnn.keras")

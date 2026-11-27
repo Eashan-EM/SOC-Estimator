@@ -45,3 +45,4 @@ The model is trained well for SOC < 30%. But other than that, it has errors, tha
 # Citations
 
 [1] Center for Advanced Life Cycle Engineering (CALCE), "CALCE Battery Data," University of Maryland, College Park, MD, USA. [Online]. Available: https://umd.edu
+assignment:- install spss and APPLY c4.5 on iris data, use ibm b
