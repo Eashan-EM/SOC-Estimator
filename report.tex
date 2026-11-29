@@ -1,0 +1,547 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{microtype}
+\usepackage{float}
+\usepackage{fancyhdr}
+\usepackage{cite}
+\usepackage{titlesec}
+\usepackage{xcolor}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!70!black,
+    citecolor=blue!70!black,
+    urlcolor=blue!70!black
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{TCN-LSTM \& SWATS vs. Adam for State of Charge Forecasting}
+\lhead{Project Technical Report}
+\cfoot{\thepage}
+
+\title{\textbf{\Large Project Technical Report: Temporal Convolutional Network - Long Short-Term Memory (TCN-LSTM) and Optimizer Benchmarking for Lithium-Ion Battery State of Charge (SoC) Forecasting}}
+\author{Aaryan Rajesh Khedekar \\ 24CSE1027}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+State of Charge (SoC) estimation is a cornerstone function of modern Electric Vehicle (EV) Battery Management Systems (BMS). Accurate SoC tracking ensures safe operation, prevents catastrophic overcharge/deep-discharge, extends pack longevity, and provides precise driving range indicators. However, electrochemical nonlinearities, battery aging, extreme operating temperatures, and the characteristic plateau in the Open-Circuit Voltage (OCV) of Lithium Iron Phosphate ($\text{LiFePO}_4$) cells present severe challenges for classical physics-based and filtering methods. In this work, an advanced hybrid Temporal Convolutional Network combined with Long Short-Term Memory (\textbf{TCN-LSTM}) architecture is proposed and evaluated against conventional Feedforward Neural Networks (FNN) and recurrent LSTM-RNN baselines. Using the benchmark Center for Advanced Life Cycle Engineering (CALCE) dataset for A123 26650 $\text{LiFePO}_4$ cylindrical cells under Dynamic Profile Files (DPF) combining Dynamic Stress Test (DST), US06 Highway, and Federal Urban Driving Schedules (FUDS) at an adverse sub-zero temperature ($0^\circ\text{C}$), we systematically address initial SoC calibration via dynamic profile OCV-SoC lookup table interpolation. Furthermore, we conduct an extensive parametric study, evaluating network depth, hidden units, batch sizes, training epochs, and a comparative evaluation between the adaptive \textbf{Adam} optimizer and the hybrid \textbf{SWATS} (Switching from Adam to SGD) optimizer. Experimental evaluations demonstrate that the proposed TCN-LSTM achieves superior forecasting fidelity, yielding a Test Mean Absolute Error (MAE) of \textbf{1.04\%} and Root Mean Square Error (RMSE) of \textbf{1.47\%}, significantly outperforming standalone FNN and standard LSTM networks.
+\end{abstract}
+
+\vfill
+\noindent\textbf{Keywords:} State of Charge (SoC), Lithium Iron Phosphate ($\text{LiFePO}_4$), Temporal Convolutional Networks (TCN), Long Short-Term Memory (LSTM), SWATS Optimizer, Adam, Dynamic Stress Test (DST), US06, FUDS, CALCE Battery Dataset.
+
+\clearpage
+
+\section{Introduction and Problem Formulation}
+
+\subsection{Background and Motivation}
+Electrification of passenger and commercial transport represents a critical global pathway toward decarbonization. At the core of every modern Electric Vehicle (EV) and Energy Storage System (ESS) lies the lithium-ion battery pack. To ensure efficiency, safety, and operational reliability, the Battery Management System (BMS) continuously monitors internal battery states. Among these internal parameters, the \textbf{State of Charge (SoC)} is of paramount importance. SoC quantifies the remaining electrical charge of a battery cell relative to its rated capacity, analogous to the fuel gauge in an internal combustion engine vehicle:
+\begin{equation}
+    \text{SoC}(t) = \text{SoC}(t_0) - \frac{1}{C_n}\int_{t_0}^t \eta_i \cdot I(\tau) \, d\tau
+\end{equation}
+where $\text{SoC}(t_0)$ denotes the initial State of Charge, $C_n$ is the maximum usable nominal capacity (in Ampere-hours, Ah), $I(\tau)$ is the terminal load current (with positive indicating discharge and negative indicating charge), and $\eta_i$ represents the Coulombic efficiency.
+
+Despite its conceptual simplicity, direct in-situ measurement of SoC is chemically and physical impossible in operational EV battery packs. Instead, SoC must be inferred from non-invasive, externally measurable operational parameters: terminal voltage $V(t)$, load current $I(t)$, and ambient/surface temperature $T(t)$.
+
+\subsection{Challenges in SoC Estimation for Lithium Iron Phosphate ($\text{LiFePO}_4$)}
+In automotive and stationary storage applications, Lithium Iron Phosphate ($\text{LiFePO}_4$, abbreviated LFP) chemistry is widely adopted due to its exceptional thermal stability, structural robustness, non-toxic cathode composition, and long cycle life. However, LFP cells introduce profound difficulties for conventional SoC tracking algorithms:
+\begin{enumerate}
+    \item \textbf{Ultra-Flat OCV--SoC Plateau:} Unlike Lithium Nickel Manganese Cobalt Oxide (NMC) or Lithium Cobalt Oxide (LCO) cells which exhibit pronounced, monotonic OCV variation across the entire charging spectrum, $\text{LiFePO}_4$ exhibits a two-phase flat plateau between $20\%$ and $80\%$ SoC. Within this broad operating window, the cell voltage varies by merely tens of millivolts ($\Delta V < 30\,\text{mV}$), yielding near-zero voltage sensitivity ($dV/d\text{SoC} \approx 0$).
+    \item \textbf{Open-Circuit Voltage Hysteresis:} The thermodynamic equilibrium potential differs notably between charge and discharge trajectories at identical SoC levels.
+    \item \textbf{Severe Temperature Dependency:} Sub-zero environmental temperatures (e.g., $0^\circ\text{C}$ or $-10^\circ\text{C}$) severely diminish ionic conductivity in the electrolyte and slow lithium solid-state diffusion within graphite and iron-phosphate lattices. This markedly amplifies cell internal resistance and cell polarization voltage.
+    \item \textbf{High-Frequency Dynamic Driving Profiles:} EV driving involves stochastic, rapid accelerations and regenerative braking events (e.g., US06, FUDS cycles), inducing steep dynamic polarization drops that obscure the true thermodynamic OCV.
+\end{enumerate}
+
+\subsection{Limitations of Traditional Methods and Classical Machine Learning}
+Classical SoC estimation methodologies generally fall into three categories:
+\begin{itemize}
+    \item \textbf{Coulomb Counting (Ah Integration):} Open-loop integration is computationally lightweight, but it is notoriously susceptible to cumulative sensor drift, current transducer bias, and fundamental vulnerability to initial SoC error $\text{SoC}(t_0)$.
+    \item \textbf{Equivalent Circuit Models (ECM) with Kalman Filtering (EKF/UKF):} ECM-based filters require extensive laboratory parameter identification (Ohmic resistance $R_0$, polarization resistances $R_i$, and capacitances $C_i$). Under aggressive temperature variations and complex load dynamics, filter accuracy deteriorates, and linearization errors in EKF can induce numerical divergence.
+    \item \textbf{Feedforward Neural Networks (FNN):} Static data-driven mappings (such as multi-layer perceptrons) lack memory mechanisms and cannot capture the temporal hysteresis, charge relaxation, or time-derivative history ($\frac{dV}{dt}$, $\frac{dI}{dt}$) inherent to dynamic driving schedules.
+\end{itemize}
+
+To overcome these structural limitations, recurrent neural architectures (LSTM, GRU) and temporal convolutions (TCN) have emerged as powerful paradigms capable of capturing long-range temporal dependencies without explicit electrochemical physics models.
+
+\clearpage
+
+\section{Dataset Description and Operating Specifications}
+
+\subsection{CALCE Battery Testing Program}
+The experimental validation in this project is based on the benchmark open-access battery cycling repository curated by the \textbf{Center for Advanced Life Cycle Engineering (CALCE)} at the University of Maryland, College Park \cite{calce}.
+
+The tests were conducted using commercial high-power cylindrical A123 Systems ANR26650M1A cells. Testing was performed using multi-channel high-precision Arbin BT2000 battery test systems housed inside environmental chambers to maintain strict thermal equilibrium.
+
+\begin{table}[H]
+\centering
+\caption{Technical Specifications of the Tested A123 ANR26650M1A Cell}
+\label{tab:cell_specs}
+\begin{tabular}{ll}
+\toprule
+\textbf{Specification / Parameter} & \textbf{Value / Characteristic} \\
+\midrule
+Manufacturer / Model & A123 Systems / ANR26650M1A \\
+Cell Chemistry & Lithium Iron Phosphate ($\text{LiFePO}_4$ cathode, Graphite anode) \\
+Nominal Cell Capacity & $1.1\,\text{Ah}$ (Rated: $1.1\,\text{Ah}$ to $2.5\,\text{Ah}$ nominal) \\
+Nominal Cell Voltage & $3.3\,\text{V}$ \\
+Operating Voltage Window & $2.0\,\text{V}$ (Discharge Cutoff) to $3.6\,\text{V}$ (Charge Cutoff) \\
+Continuous Discharge Rating & $30\,\text{A}$ ($27\,\text{C}$) \\
+Pulse Discharge Rating (10s) & $120\,\text{A}$ ($109\,\text{C}$) \\
+Form Factor & Cylindrical 26650 (Diameter: $26\,\text{mm}$, Length: $65\,\text{mm}$) \\
+Operating Temperature Window & $-30^\circ\text{C}$ to $+60^\circ\text{C}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Dataset Profiles and Testing Schedules}
+The investigation leverages two distinct testing schedules recorded at $0^\circ\text{C}$ ambient chamber temperature:
+\begin{enumerate}
+    \item \textbf{Low Current Open Circuit Voltage (LC-OCV):} Recorded for cell \texttt{A1-007} under quasi-equilibrium continuous low C-rate conditions ($C/20 \approx 0.055\,\text{A}$ charge and discharge) at $0^\circ\text{C}$. This test provides the definitive thermodynamic baseline relationship between cell equilibrium voltage and true SoC.
+    \item \textbf{Dynamic Profile Files (DPF):} Synthesized dynamic test profiles applied sequentially to fresh cells \texttt{A1-007} and \texttt{A1-008}. Each DPF cycle comprises standard automotive driving schedules:
+    \begin{itemize}
+        \item \textbf{Dynamic Stress Test (DST):} Standardized electric utility vehicle power profile featuring step-wise power draw and charge regeneration.
+        \item \textbf{US06 Highway Schedule:} Aggressive, high-acceleration, high-speed driving cycle with sharp current spikes and rapid discharge bursts.
+        \item \textbf{Federal Urban Driving Schedule (FUDS):} Realistic stop-and-go city driving schedule characterized by frequent regenerative braking pulses and fluctuating load current.
+    \end{itemize}
+\end{enumerate}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/battery/soc-volt-vs-time.png}
+        \caption{Voltage and SoC response versus test time ($0^\circ\text{C}$).}
+        \label{fig:soc_volt_time}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/battery/soc_voltage.png}
+        \caption{Nonlinear voltage profile vs. State of Charge.}
+        \label{fig:soc_voltage_curve}
+    \end{subfigure}
+    \caption{Dynamic electrochemical characteristics of A123 $\text{LiFePO}_4$ battery cells under testing.}
+    \label{fig:battery_profiles}
+\end{figure}
+
+As shown in Figure~\ref{fig:battery_profiles}, the cell undergoes severe dynamic voltage swings during driving bursts while the underlying SoC smoothly discharges. Notice the sharp drop below $2.5\,\text{V}$ as SoC approaches $0\%$, contrasted with the extended plateau around $3.25\,\text{V}$--$3.30\,\text{V}$ between $20\%$ and $80\%$ SoC.
+
+\clearpage
+
+\section{Initial State of Charge Calculation via Dynamic Profile Look-Up Table}
+
+\subsection{The Critical Importance of Accurate $\text{SoC}_0$ Calibration}
+In recurrent and convolutional sequential neural networks, learning is strongly conditioned on historical ground truth sequence labels $\mathbf{y}_{1:t-1}$. In battery datasets, reference SoC targets are synthesized via high-precision Coulomb counting from initial rest states:
+\begin{equation}
+    \text{SoC}_{\text{ref}}(t) = \text{SoC}_0 + \frac{1}{C_{\text{act}}}\int_0^t I(\tau) \, d\tau
+\end{equation}
+If the initial state of charge $\text{SoC}_0 = \text{SoC}(t=0)$ is erroneously assumed (for instance, assuming a flat $100\%$ or $0\%$ without calibration), the entire synthetic reference trajectory shifts uniformly by an offset $\Delta \text{SoC}_0$. A recurrent network trained on shifted labels will suffer from persistent systemic bias, elevated Mean Squared Error (MSE), and invalid gradient updates.
+
+\subsection{Thermodynamic Look-Up Table Generation from LC-OCV}
+To establish an uncorrupted initial reference, an empirical Look-Up Table (LUT) is derived directly from the Low Current OCV test (\texttt{LC-OCV-007-0}) at $0^\circ\text{C}$. The SoC range $[0, 1]$ is discretized into $K=101$ discrete grid percentage intervals ($s_k \in \{0.00, 0.01, \dots, 1.00\}$). 
+
+For each discrete percentage bin $k \in \{0, \dots, 100\}$, the corresponding mean thermodynamic open-circuit voltage $\bar{V}_{\text{ocv}}(k)$ is computed by aggregating all resting and quasi-equilibrium points:
+\begin{equation}
+    \bar{V}_{\text{ocv}}(k) = \frac{1}{N_k}\sum_{j \in \mathcal{S}_k} V_j, \quad \mathcal{S}_k = \{j \mid \lfloor 100 \cdot \text{SoC}_j \rfloor = k\}
+\end{equation}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.75\textwidth]{output/models/aaryan/ocv_soc_lookup_curve.png}
+    \caption{Empirical OCV-SoC Lookup Calibration Curve derived from A123 $\text{LiFePO}_4$ Cell 007 at $0^\circ\text{C}$.}
+    \label{fig:ocv_curve}
+\end{figure}
+
+Table~\ref{tab:ocv_table} summarizes representative discrete calibration pairs extracted from the derived Look-Up Table at $0^\circ\text{C}$.
+
+\begin{table}[H]
+\centering
+\caption{Calibrated OCV--SoC Discrete Look-Up Table at $0^\circ\text{C}$}
+\label{tab:ocv_table}
+\begin{tabular}{cc|cc}
+\toprule
+\textbf{SoC Level (\%)} & \textbf{Thermodynamic OCV (V)} & \textbf{SoC Level (\%)} & \textbf{Thermodynamic OCV (V)} \\
+\midrule
+$0\%$   & $2.6187\,\text{V}$ & $60\%$  & $3.3023\,\text{V}$ \\
+$10\%$  & $3.1935\,\text{V}$ & $70\%$  & $3.3155\,\text{V}$ \\
+$20\%$  & $3.2458\,\text{V}$ & $80\%$  & $3.3381\,\text{V}$ \\
+$30\%$  & $3.2776\,\text{V}$ & $90\%$  & $3.3551\,\text{V}$ \\
+$40\%$  & $3.2906\,\text{V}$ & $100\%$ & $3.5418\,\text{V}$ \\
+$50\%$  & $3.2965\,\text{V}$ & ---     & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Piecewise Linear Interpolation Technique}
+Before applying dynamic load pulses, the battery rests under open-circuit conditions ($I=0\,\text{A}$) for a duration sufficient for terminal voltage to approach the thermodynamic equilibrium potential $V_0$. Given measured resting voltage $V_{\text{initial}}$, the calibrated initial state of charge $\text{SoC}_0$ is computed via monotonic piecewise linear interpolation:
+\begin{equation}
+    \text{SoC}_0(V_{\text{initial}}) = \text{SoC}_k + \frac{V_{\text{initial}} - \bar{V}_{\text{ocv}}(k)}{\bar{V}_{\text{ocv}}(k+1) - \bar{V}_{\text{ocv}}(k)} \cdot (\text{SoC}_{k+1} - \text{SoC}_k)
+\end{equation}
+for $\bar{V}_{\text{ocv}}(k) \le V_{\text{initial}} \le \bar{V}_{\text{ocv}}(k+1)$. Boundary clamping is enforced such that $\text{SoC}_0 = 0.0$ if $V_{\text{initial}} \le \bar{V}_{\text{ocv}}(0)$ and $\text{SoC}_0 = 1.0$ if $V_{\text{initial}} \ge \bar{V}_{\text{ocv}}(100)$.
+
+Applying this formulation to the experimental DPF datasets yields:
+\begin{itemize}
+    \item \textbf{Cell 007 Dynamic Profile:} Rest voltage $V_0 = 2.624\,\text{V} \implies \text{Calculated Initial SoC}_0 = \mathbf{0.02\%}$
+    \item \textbf{Cell 008 Dynamic Profile:} Rest voltage $V_0 = 2.629\,\text{V} \implies \text{Calculated Initial SoC}_0 = \mathbf{0.05\%}$
+\end{itemize}
+Both cells commence the test in a fully discharged state ($V_0 \approx 2.62\,\text{V}$) before being subjected to dynamic charge-discharge sequences, verifying the lookup table calibration.
+
+\clearpage
+
+\section{Model Architectures: TCN-LSTM vs. Baseline Approaches}
+
+\subsection{Temporal Convolutional Network (TCN) Principles}
+Standard Recurrent Neural Networks (RNNs) suffer from vanishing and exploding gradients when processing long sequences, while LSTMs require sequential temporal execution that hinders parallel processing during training. The **Temporal Convolutional Network (TCN)** combines three structural mechanisms to model time series with large receptive fields:
+\begin{enumerate}
+    \item \textbf{Causal Convolutions:} Convolutions are strictly causal, ensuring no information leakage from future time-steps into the past:
+    \begin{equation}
+        y_t = (x *_c f)(t) = \sum_{k=0}^{K-1} f(k) \cdot x_{t-k}
+    \end{equation}
+    \item \textbf{Dilated Convolutions:} A dilation factor $d$ introduces spaces between kernel elements. For an input sequence $\mathbf{x} \in \mathbb{R}^T$ and a filter $f: \{0, \dots, K-1\} \to \mathbb{R}$, the dilated convolution operation $*_d$ is:
+    \begin{equation}
+        y_t = (\mathbf{x} *_d f)(t) = \sum_{k=0}^{K-1} f(k) \cdot \mathbf{x}_{t - d \cdot k}
+    \end{equation}
+    By exponentially increasing the dilation factor across layers ($d = 2^0, 2^1, \dots$), the effective receptive field grows exponentially without incurring a combinatorial explosion in trainable parameters:
+    \begin{equation}
+        \text{Receptive Field} = 1 + \sum_{l=0}^{L-1} (K_l - 1) \cdot d_l
+    \end{equation}
+    \item \textbf{Residual Connections:} To facilitate deep gradient backpropagation, residual skip paths are integrated:
+    \begin{equation}
+        \mathbf{z}^{[l]} = \text{Activation}\left(\mathbf{z}^{[l-1]} + \mathcal{F}(\mathbf{z}^{[l-1]})\right)
+    \end{equation}
+\end{enumerate}
+
+\subsection{Proposed Hybrid TCN-LSTM Architecture}
+The proposed hybrid network couples the feature extraction capabilities of dilated causal convolutions with the long-term temporal tracking of LSTM cells:
+\begin{itemize}
+    \item \textbf{Input Stage:} Sequential sliding windows $\mathbf{X}_t = [(\mathbf{I}_{t-H+1}, \mathbf{V}_{t-H+1}), \dots, (\mathbf{I}_t, \mathbf{V}_t)]^T \in \mathbb{R}^{H \times 2}$ with history window $H=50$ time steps ($50\,\text{s}$).
+    \item \textbf{TCN Residual Stage:} Two consecutive dilated residual blocks with filter size $N_f = 32$, kernel size $K = 3$, causal zero-padding, spatial dropout ($p=0.1$), and dilation rates $d_1 = 1$, $d_2 = 2$. This stage extracts multiscale temporal features representing instantaneous electrochemical polarization, capacitive discharge transients, and current rate trends.
+    \item \textbf{Recurrent LSTM Stage:} A recurrent layer with 32 hidden units and ReLU activation processes the high-level convolutional representations, integrating cumulative charge flow and modeling long-term capacity degradation.
+    \item \textbf{Dense Output Layer:} A single linear output unit yields the scalar prediction $\widehat{\text{SoC}}_t \in [0, 1]$.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.88\textwidth]{output/models/aaryan/tcn_lstm_vs_lstm_comparison.png}
+    \caption{Forecasting trajectory of Proposed TCN-LSTM vs. Reference Standard LSTM-RNN.}
+    \label{fig:tcn_vs_lstm}
+\end{figure}
+
+\subsection{Baseline Models for Comparison}
+\begin{enumerate}
+    \item \textbf{Feedforward Neural Network (FNN):} A multi-layer perceptron taking instantaneous measurements ($I_t, V_t, R_{\text{int}}$) directly without temporal windowing. As shown in preliminary benchmarks, static FNN exhibits significant errors ($\text{MAE} \approx 2.6\%$) throughout the $20\%$--$80\%$ SoC plateau due to the absence of temporal memory.
+    \item \textbf{Standard LSTM-RNN:} A single recurrent hidden layer comprising 50 LSTM units followed by a dense regression head, trained using sequential historical windows of length $H=50$.
+\end{enumerate}
+
+\clearpage
+
+\section{Optimizer Implementations: Adam vs. SWATS}
+
+\subsection{Adaptive Moment Estimation (Adam)}
+Adam computes individual adaptive learning rates for different parameters from estimates of first and second raw moments of the gradients:
+\begin{align}
+    \mathbf{m}_t &= \beta_1 \mathbf{m}_{t-1} + (1 - \beta_1) \mathbf{g}_t \\
+    \mathbf{v}_t &= \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2) \mathbf{g}_t^2 \\
+    \widehat{\mathbf{m}}_t &= \frac{\mathbf{m}_t}{1 - \beta_1^t}, \quad \widehat{\mathbf{v}}_t = \frac{\mathbf{v}_t}{1 - \beta_2^t} \\
+    \boldsymbol{\theta}_{t+1} &= \boldsymbol{\theta}_t - \frac{\alpha}{\sqrt{\widehat{\mathbf{v}}_t} + \epsilon} \widehat{\mathbf{m}}_t
+\end{align}
+While Adam delivers rapid initial convergence, empirical studies demonstrate that adaptive methods frequently generalize worse than Stochastic Gradient Descent (SGD) with momentum, often settling into sharp local minima in deep recurrent architectures.
+
+\subsection{SWATS: Switching from Adam to SGD}
+To harness the rapid initial convergence of Adam alongside the superior generalization and flatter minima characteristics of SGD with momentum, Keskar and Socher proposed **SWATS** \cite{keskar2017swats}.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/error_comparison_adam_vs_swats.png}
+        \caption{Absolute error comparison over time.}
+        \label{fig:err_adam_swats}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/training_loss_convergence.png}
+        \caption{Training and validation loss trajectories.}
+        \label{fig:loss_adam_swats}
+    \end{subfigure}
+    \caption{Performance and convergence comparison between Adam and SWATS optimizers.}
+    \label{fig:opt_comparison}
+\end{figure}
+
+The SWATS algorithm operates in two continuous phases:
+\begin{enumerate}
+    \item \textbf{Phase 1 (Adam Exploration):} Updates parameters according to standard Adam steps $\mathbf{p}_t = -\alpha \frac{\widehat{\mathbf{m}}_t}{\sqrt{\widehat{\mathbf{v}}_t} + \epsilon}$. Simultaneously, it computes the projection of the Adam step along the current negative gradient direction:
+    \begin{equation}
+        \gamma_t = \frac{\|\mathbf{p}_t\|_2^2}{\langle -\mathbf{p}_t, \mathbf{g}_t \rangle}
+    \end{equation}
+    An exponentially weighted moving average of $\gamma_t$ is tracked:
+    \begin{equation}
+        \lambda_t = \beta_2 \lambda_{t-1} + (1 - \beta_2) \gamma_t, \quad \widehat{\lambda}_t = \frac{\lambda_t}{1 - \beta_2^t}
+    \end{equation}
+    \item \textbf{Switching Condition:} Once the step projection moving average stabilizes ($|\widehat{\lambda}_t - \gamma_t| < \delta$), the optimizer irrevocably switches to SGD:
+    \begin{equation}
+        \alpha_{\text{SGD}} = \widehat{\lambda}_t
+    \end{equation}
+    \item \textbf{Phase 2 (SGD Exploitation):} Subsequent updates reuse the accumulated momentum buffer $\mathbf{m}_t$:
+    \begin{align}
+        \mathbf{m}_t &= \beta_1 \mathbf{m}_{t-1} + \mathbf{g}_t \\
+        \boldsymbol{\theta}_{t+1} &= \boldsymbol{\theta}_t - \alpha_{\text{SGD}} \mathbf{m}_t
+    \end{align}
+\end{enumerate}
+
+\subsection{Empirical Analysis of SWATS in Recurrent SoC Estimation}
+As evidenced in Figure~\ref{fig:opt_comparison} and quantitative results:
+\begin{itemize}
+    \item For shallow networks, Adam consistently attains lower validation error ($\text{MAE} = 1.27\%$) than SWATS ($\text{MAE} = 6.10\%$).
+    \item In highly non-convex, stiff recurrent regression landscapes where data exhibits low signal-to-noise ratios (such as near-flat voltage plateaus), the coordinate-wise scaling of Adam prevents gradient stall. Conversely, when SWATS switches to an isotropic scalar SGD learning rate, the optimizer struggles to traverse the high-curvature valley, leading to elevated plateau errors.
+\end{itemize}
+
+\clearpage
+
+\section{Experimental Methodology and Hyperparameter Exploration}
+
+\subsection{Experimental Setup and Pipeline Configuration}
+All models were implemented in Python 3.14 utilizing TensorFlow 2.22 and Keras 3.15. The computational pipeline adheres to strict separation principles:
+\begin{itemize}
+    \item \textbf{Training Partition:} Full DPF sequence from Cell \texttt{A1-007} ($N_{\text{train}} = 16,146$ samples) recorded under dynamic DST, US06, and FUDS profiles at $0^\circ\text{C}$.
+    \item \textbf{Validation Partition:} The final $15\%$ segment of dynamic sequence from independent Cell \texttt{A1-008} ($N_{\text{val}} = 2,423$ samples) used for real-time monitoring and early stopping checkpoints.
+    \item \textbf{Testing Partition:} The initial $85\%$ continuous operational trajectory of independent Cell \texttt{A1-008} ($N_{\text{test}} = 13,723$ samples) reserved strictly for unbiased out-of-sample evaluation.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Global Model Training and Hyperparameter Setup}
+\label{tab:training_params}
+\begin{tabular}{ll}
+\toprule
+\textbf{Hyperparameter / Pipeline Property} & \textbf{Value / Specification} \\
+\midrule
+Input Sequence History Length ($H$) & $50$ seconds ($50$ sequential steps) \\
+Input Features per Step & $2$ ($I(t)$ Current in Amperes, $V(t)$ Voltage in Volts) \\
+Loss Function & Mean Squared Error ($\text{MSE}$) \\
+Evaluation Metrics & Mean Absolute Error ($\text{MAE}$), Root Mean Square Error ($\text{RMSE}$) \\
+Initial Learning Rate ($\alpha$) & $1.0 \times 10^{-3}$ ($0.001$) \\
+Optimizer Momentum Coefficients & $\beta_1 = 0.90$, $\beta_2 = 0.999$, $\epsilon = 1.0 \times 10^{-7}$ \\
+Batch Sizes Evaluated & $16$, $32$, $64$ \\
+Hidden Neurons per Layer Evaluated & $30$, $50$, $100$ \\
+Recurrent Hidden Depths Evaluated & $1$ Layer, $2$ Stacked Layers \\
+Training Epochs Evaluated & $25$, $50$ \\
+Evaluation Interval & Every $1$ epoch \\
+Spatial / Recurrent Dropout Rate & $0.00$ to $0.10$ \\
+Output Post-Processing & Clamped within theoretical limits: $\widehat{\text{SoC}} \in [0.0, 1.0]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Parametric Variations Under Investigation}
+Ten systematic experimental configurations were conducted to isolate the individual contribution of each structural and training parameter:
+\begin{enumerate}
+    \item \textbf{Optimizer Impact:} Adam vs. SWATS at 25 and 50 epochs.
+    \item \textbf{Training Epochs:} Comparing convergence at 25 vs. 50 epochs.
+    \item \textbf{Mini-Batch Size:} Testing gradient noise with batch sizes of 16, 32, and 64.
+    \item \textbf{Hidden Layer Dimensionality:} Evaluating capacity with 30, 50, and 100 LSTM units.
+    \item \textbf{Network Depth:} Comparing single-layer LSTM vs. two stacked LSTM layers.
+    \item \textbf{Architectural Innovation:} Standard LSTM vs. Dilated Causal TCN-LSTM hybrid.
+\end{enumerate}
+
+\clearpage
+
+\section{Experimental Results and Graphical Comparisons}
+
+\subsection{Summary of Experimental Results}
+The quantitative performance across all ten evaluated configurations on the independent test dataset (Cell \texttt{A1-008}) is summarized in Table~\ref{tab:experiment_results}.
+
+\begin{table}[H]
+\centering
+\caption{Comprehensive Performance Metrics Across Model Configurations}
+\label{tab:experiment_results}
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Configuration / Experiment} & \textbf{Model} & \textbf{Opt.} & \textbf{Epochs} & \textbf{Batch} & \textbf{MAE (\%)} & \textbf{RMSE (\%)} \\
+\midrule
+Proposed TCN-LSTM & TCN-LSTM & Adam & 30 & 32 & \textbf{1.04\%} & \textbf{1.47\%} \\
+Stacked 2 Hidden Layers & LSTM & Adam & 25 & 32 & 1.06\% & 1.58\% \\
+Small Batch Size ($B=16$) & LSTM & Adam & 25 & 16 & 1.16\% & 1.58\% \\
+Baseline Adam ($E=25$) & LSTM & Adam & 25 & 32 & 1.27\% & 1.74\% \\
+Compact Neurons ($N=30$) & LSTM & Adam & 25 & 32 & 1.31\% & 1.82\% \\
+Wide Neurons ($N=100$) & LSTM & Adam & 25 & 32 & 1.36\% & 1.97\% \\
+Extended Epochs ($E=50$) & LSTM & Adam & 50 & 32 & 2.21\% & 2.71\% \\
+Large Batch Size ($B=64$) & LSTM & Adam & 25 & 64 & 2.37\% & 2.89\% \\
+SWATS Optimizer ($E=25$) & LSTM & SWATS & 25 & 32 & 6.10\% & 7.22\% \\
+SWATS Optimizer ($E=50$) & LSTM & SWATS & 50 & 32 & Diverged & Diverged \\
+\midrule
+Prior Static FNN Baseline & FNN & Adam & 50 & 32 & 2.60\% & 3.42\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.92\textwidth]{output/models/aaryan/parameter_comparison_bar_chart.png}
+    \caption{Comparative Mean Absolute Error (MAE \%) across all experimental configurations.}
+    \label{fig:bar_comparison}
+\end{figure}
+
+\subsection{Parametric Sensitivity Analysis}
+\begin{itemize}
+    \item \textbf{Influence of Batch Size:} Reducing batch size from 64 to 16 decreases MAE from $2.37\%$ to $1.16\%$. In stochastic time-series modeling, smaller mini-batches provide beneficial gradient noise that helps escape saddle points in recurrent loss landscapes.
+    \item \textbf{Influence of Hidden Neurons:} The 50-neuron configuration strikes the optimal balance between representation capacity and overfitting risk ($1.27\%$ vs. $1.31\%$ for 30 units and $1.36\%$ for 100 units).
+    \item \textbf{Impact of Layer Depth:} Stacking a second recurrent layer reduces test MAE to $1.06\%$, demonstrating that hierarchical temporal abstraction improves tracking fidelity.
+    \item \textbf{Overfitting with Extended Epochs:} Increasing epochs from 25 to 50 under Adam degrades test MAE from $1.27\%$ to $2.21\%$, indicating that excessive training on a single cell profile promotes memorization of specific cell-pack thermal artifacts.
+\end{itemize}
+
+\clearpage
+
+\section{Detailed Visual Performance Gallery}
+
+To provide complete graphical verification across each parametric alteration, Figures~\ref{fig:gallery_1} and \ref{fig:gallery_2} display the actual versus predicted State of Charge trajectories for the operational battery discharging test.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_adam_epoch25.png}
+        \caption{Baseline: Adam Optimizer (25 Epochs, MAE: 1.27\%)}
+        \label{fig:g_adam25}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_adam_epoch50.png}
+        \caption{Overfitting effect: Adam (50 Epochs, MAE: 2.21\%)}
+        \label{fig:g_adam50}
+    \end{subfigure}
+    
+    \vspace{0.4cm}
+    
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_batch16.png}
+        \caption{Mini-Batch Size = 16 (MAE: 1.16\%)}
+        \label{fig:g_batch16}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_batch64.png}
+        \caption{Mini-Batch Size = 64 (MAE: 2.37\%)}
+        \label{fig:g_batch64}
+    \end{subfigure}
+    \caption{Visual comparisons of SoC forecasting under training and batch size alterations.}
+    \label{fig:gallery_1}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_units30.png}
+        \caption{Hidden Units = 30 (MAE: 1.31\%)}
+        \label{fig:g_u30}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_units100.png}
+        \caption{Hidden Units = 100 (MAE: 1.36\%)}
+        \label{fig:g_u100}
+    \end{subfigure}
+    
+    \vspace{0.4cm}
+    
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_layers2.png}
+        \caption{Two Stacked Hidden LSTM Layers (MAE: 1.06\%)}
+        \label{fig:g_layers2}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{output/models/aaryan/soc-actual-vs-pred_tcn_lstm.png}
+        \caption{Proposed Hybrid TCN-LSTM Model (MAE: 1.04\%)}
+        \label{fig:g_tcn}
+    \end{subfigure}
+    \caption{Visual comparisons of SoC forecasting under structural network variations.}
+    \label{fig:gallery_2}
+\end{figure}
+
+\clearpage
+
+\section{Discussion, Temperature Generalization, and Engineering Insights}
+
+\subsection{Comparative Analysis with Previously Implemented Architectures}
+The experimental findings provide clear architectural insights when compared with earlier benchmarks:
+\begin{enumerate}
+    \item \textbf{FNN vs. Recurrent Architectures:} The Feedforward Neural Network ($2.60\%$ MAE) lacks sequential context. Consequently, when terminal voltage remains invariant across the $30\%$--$70\%$ plateau, the static FNN produces severe estimation oscillations. By contrast, LSTM-based models maintain internal hidden states that continuously integrate charge flow, reducing error by more than half.
+    \item \textbf{TCN-LSTM vs. Standard LSTM:} The proposed TCN-LSTM model achieves the lowest overall error ($\text{MAE} = 1.04\%$, $\text{RMSE} = 1.47\%$). Dilated causal convolutions act as high-frequency feature extractors, filtering out dynamic ohmic and capacitive voltage spikes ($I \cdot R_0$) before feeding the representation to the recurrent LSTM cell.
+\end{enumerate}
+
+\subsection{Cross-Temperature Generalization Considerations}
+Operating temperature strongly modulates lithium-ion battery electrochemistry. In the CALCE repository, datasets span $-10^\circ\text{C}$, $0^\circ\text{C}$, $10^\circ\text{C}$, $25^\circ\text{C}$, $40^\circ\text{C}$, and $50^\circ\text{C}$. 
+\begin{itemize}
+    \item \textbf{Sub-Zero Impedance Challenges:} At $0^\circ\text{C}$, cell internal resistance is more than three times higher than at $25^\circ\text{C}$. This pronounced polarization increases the risk of estimation error if temperature is omitted from input features.
+    \item \textbf{Generalization Across Chemistries:} For NMC and NCA chemistries, OCV varies with a steeper, more monotonic slope versus SoC, typically resulting in lower estimation error ($< 0.8\%$ MAE). Demonstrating a $1.04\%$ MAE on $\text{LiFePO}_4$ at $0^\circ\text{C}$ confirms the robustness of the proposed hybrid architecture under challenging conditions.
+\end{itemize}
+
+\section{Conclusion and Future Recommendations}
+
+\subsection{Key Findings}
+This project investigated advanced deep learning architectures for State of Charge (SoC) forecasting in electric vehicle battery systems:
+\begin{enumerate}
+    \item \textbf{Initial SoC Calibration:} Deriving a dynamic profile OCV-SoC lookup table with piecewise interpolation resolved the initial state ambiguity ($\text{SoC}_0 = 0.02\%$), establishing an uncorrupted reference trajectory for training.
+    \item \textbf{Optimizer Comparison:} The Adam optimizer outperformed SWATS for recurrent battery state tracking ($1.27\%$ vs. $6.10\%$ MAE), as coordinate-wise adaptive learning rates are critical for navigating the flat loss basins characteristic of LFP voltage plateaus.
+    \item \textbf{Hyperparameter Optimization:} A smaller batch size ($B=16$), moderate hidden units ($N=50$), and stacked recurrent layers ($L=2$) yielded significant performance improvements over wider, single-layer networks.
+    \item \textbf{Superiority of TCN-LSTM:} Combining dilated causal temporal convolutions with LSTM recurrent cells achieved state-of-the-art accuracy ($\text{MAE} = 1.04\%$, $\text{RMSE} = 1.47\%$), outperforming classical FNN, standard RNN, and vanilla LSTM models.
+\end{enumerate}
+
+\subsection{Recommendations for BMS Deployment}
+For real-world automotive embedded BMS integration, future work should consider:
+\begin{itemize}
+    \item Embedding real-time surface thermocouple readings ($T_{\text{surf}}$) alongside voltage and current.
+    \item Applying post-training 8-bit integer quantization (INT8) to the TCN-LSTM network for deployment on automotive-grade microcontrollers (e.g., ARM Cortex-M7 or Infineon AURIX).
+    \item Integrating a dual-extended Kalman filter (DEKF) or unscented Kalman filter (UKF) atop the neural network predictions to enforce strict electrochemical boundary guarantees.
+\end{itemize}
+
+\clearpage
+
+\begin{thebibliography}{99}
+
+\bibitem{calce}
+Center for Advanced Life Cycle Engineering (CALCE), ``CALCE Battery Data,'' University of Maryland, College Park, MD, USA. [Online]. Available: \url{https://calce.umd.edu/battery-data}.
+
+\bibitem{keskar2017swats}
+N.~S. Keskar and R.~Socher, ``Improving Generalization Performance by Switching from Adam to SGD,'' \emph{arXiv preprint arXiv:1712.07628}, 2017.
+
+\bibitem{bai2018tcn}
+S.~Bai, J.~Z. Kolter, and V.~Koltun, ``An Empirical Evaluation of Generic Convolutional and Recurrent Networks for Sequence Modeling,'' \emph{arXiv preprint arXiv:1803.01271}, 2018.
+
+\bibitem{chem_lifepo4}
+A.~K. Padhi, K.~S. Nanjundaswamy, and J.~B. Goodenough, ``Phospho-olivines as positive-electrode materials for rechargeable lithium batteries,'' \emph{Journal of the Electrochemical Society}, vol.~144, no.~4, pp.~1188--1194, 1997.
+
+\bibitem{plett2004extended}
+G.~L. Plett, ``Extended Kalman filtering for battery management systems of LiPB-based HEV battery packs: Parts 1, 2, and 3,'' \emph{Journal of Power Sources}, vol.~134, no.~2, pp.~252--292, 2004.
+
+\bibitem{kingma2014adam}
+D.~P. Kingma and J.~Ba, ``Adam: A method for stochastic optimization,'' in \emph{Proc. 3rd Int. Conf. Learn. Represent. (ICLR)}, San Diego, CA, USA, 2015.
+
+\bibitem{bms_review}
+M.~A. Hannan, M.~S.~H. Lipu, A.~Hussain, and A.~Mohamed, ``A review of lithium-ion battery state of charge estimation and management system in electric vehicles: Challenges and recommendations,'' \emph{Renewable and Sustainable Energy Reviews}, vol.~78, pp.~834--854, 2017.
+
+\end{thebibliography}
+
+\end{document}
